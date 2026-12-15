@@ -59,6 +59,20 @@ inotify_event_dump(struct inotify_event *evt)
 #endif /* !NDEBUG */
 
 
+/* Linux syscall numbers for the raw inotify calls below (the host's, not Darwin's) */
+#if defined(__x86_64__)
+#define VN_NR_INOTIFY_ADD_WATCH 254
+#define VN_NR_INOTIFY_RM_WATCH 255
+#elif defined(__aarch64__) || defined(__arm64__)
+#define VN_NR_INOTIFY_ADD_WATCH 27
+#define VN_NR_INOTIFY_RM_WATCH 28
+#elif defined(__i386__)
+#define VN_NR_INOTIFY_ADD_WATCH 292
+#define VN_NR_INOTIFY_RM_WATCH 293
+#elif defined(DARLING)
+#error "inotify syscall numbers are missing for this architecture"
+#endif
+
 #ifdef DARLING
 /*
  * x86Sim: one inotify instance per kqueue, not one per knote.
@@ -193,7 +207,7 @@ vn_add_watch(struct evfilt_data *d, struct knote *kn)
     char fdpath[64];
 
     snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", (int) kn->kev.ident);
-    return (__linux_syscall(254 /* __NR_inotify_add_watch, x86-64 */, d->ifd, (long) fdpath,
+    return (__linux_syscall(VN_NR_INOTIFY_ADD_WATCH, d->ifd, (long) fdpath,
             (long) (vn_mask(kn) | IN_MASK_ADD)));
 }
 
@@ -411,7 +425,7 @@ evfilt_vnode_knote_delete(struct filter *filt, struct knote *kn)
         if (d->w[i].wd == wd)
             shared = 1;
     if (wd >= 0 && !shared)
-        (void) __linux_syscall(255 /* __NR_inotify_rm_watch, x86-64 */, d->ifd, wd);
+        (void) __linux_syscall(VN_NR_INOTIFY_RM_WATCH, d->ifd, wd);
     return (0);
 }
 
@@ -544,7 +558,7 @@ add_watch(struct filter *filt, struct knote *kn)
         char fdpath[64];
         long r;
         snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", (int) kn->kev.ident);
-        r = __linux_syscall(254 /* __NR_inotify_add_watch, x86-64 */, ifd, (long) fdpath, mask);
+        r = __linux_syscall(VN_NR_INOTIFY_ADD_WATCH, ifd, (long) fdpath, mask);
         if (r < 0) {
             errno = (r == -2) ? ENOENT : (r == -13) ? EACCES : (r == -28) ? ENOSPC : EINVAL;
             kn->kev.data = -1;
