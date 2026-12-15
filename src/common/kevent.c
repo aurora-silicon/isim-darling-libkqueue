@@ -346,8 +346,10 @@ err_path:
             eventlist->flags = EV_ERROR;
 #endif
 #ifdef DARLING
-            if (event_qos)
+            if (event_qos) {
                 event_qos[nret].qos = qos;
+                event_qos[nret].ext[2] = 0;
+            }
 #endif
             nevents--;
             eventlist++;
@@ -450,6 +452,9 @@ kevent_impl(int kqfd, const struct kevent *changelist, int nchanges,
 }
 
 extern pthread_mutex_t kq_mtx;
+
+/* Older backends only write the note priority into the QoS array. */
+const int VISIBLE kevent64_qos_returns_message_priority = 1;
 
 int VISIBLE
 kevent64_qos_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
