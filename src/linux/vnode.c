@@ -206,14 +206,16 @@ vn_mask(struct knote *kn)
 {
     struct stat sb;
     uint32_t mask = 0;
+    const bool dir = fstat(kn->kev.ident, &sb) == 0 && S_ISDIR(sb.st_mode);
 
-    /* not IN_CLOSE: the watch is on the inode, so any process closing the file fired it; close() drops our knotes */
-    if (kn->kev.fflags & NOTE_DELETE)
-        mask |= IN_ATTRIB | IN_DELETE_SELF;
+    /* not IN_CLOSE: the watch is on the inode, so any process closing the file fired it; close() drops our knotes.
+       A name that goes is IN_ATTRIB on the file; Linux doesn't send it for a directory. */
+    if ((kn->kev.fflags & NOTE_DELETE) && !dir)
+        mask |= IN_ATTRIB;
     /* on a directory, XNU's NOTE_WRITE is an entry added, removed or renamed. IN_MODIFY there would be every write to
        every file in it. */
     if (kn->kev.fflags & (NOTE_WRITE | NOTE_EXTEND))
-        mask |= (fstat(kn->kev.ident, &sb) == 0 && S_ISDIR(sb.st_mode)) ? VN_ENTRY : IN_MODIFY | IN_ATTRIB;
+        mask |= dir ? VN_ENTRY : IN_MODIFY | IN_ATTRIB;
     if (kn->kev.fflags & (NOTE_ATTRIB | NOTE_LINK))
         mask |= IN_ATTRIB;
     if (kn->kev.fflags & NOTE_RENAME)
@@ -341,13 +343,23 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
         if (w->lost && (VN_CTIME(&sb).tv_sec != w->ctime.tv_sec || VN_CTIME(&sb).tv_nsec != w->ctime.tv_nsec))
             self |= IN_MODIFY | IN_ATTRIB;
         w->ctime = VN_CTIME(&sb);
-        if (sb.st_nlink == 0 && (src->kev.fflags & NOTE_DELETE))
-            dst->fflags |= NOTE_DELETE;
-        if (sb.st_nlink != src->data.vnode.nlink && (src->kev.fflags & NOTE_LINK))
-            dst->fflags |= NOTE_LINK;
+        if (self & IN_ATTRIB) {
+            /*
+             * As XNU: NOTE_DELETE when a name of the file goes, also if it has others, and once for each. A directory has
+             * one name, and fewer links also when a directory in it goes. Without IN_ATTRIB no name has come or gone, or
+             * its event is still on the way: then the number stays as it was, for that event.
+             * Not seen: a directory that is removed (Linux says so only when nobody has it open any more), and one name
+             * that goes while another comes. Wrong: a file of an overlay's lower layer with several names has one once it
+             * is written; a chmod after that looks like a name that went.
+             */
+            if ((S_ISDIR(sb.st_mode) ? sb.st_nlink == 0 : sb.st_nlink < src->data.vnode.nlink) && (src->kev.fflags & NOTE_DELETE))
+                dst->fflags |= NOTE_DELETE;
+            if (sb.st_nlink != src->data.vnode.nlink && (src->kev.fflags & NOTE_LINK))
+                dst->fflags |= NOTE_LINK;
+            src->data.vnode.nlink = sb.st_nlink;
+        }
         if (sb.st_size > src->data.vnode.size && (src->kev.fflags & NOTE_EXTEND))
             dst->fflags |= NOTE_EXTEND;
-        src->data.vnode.nlink = sb.st_nlink;
         src->data.vnode.size = sb.st_size;
     }
     w->lost = false;

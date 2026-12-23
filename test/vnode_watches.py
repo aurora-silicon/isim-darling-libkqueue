@@ -130,11 +130,24 @@ static void directory(void)
 	expect("the file gets another name", reported(plain), NOTE_WRITE);
 	mkdir("sub", 0700);
 	expect("a directory comes", reported(plain), NOTE_WRITE);
+	chmod("other", 0600);
+	expect("a file's attributes wake the process", woken(plain), false);
 	const int all = watch(".", ALL);
 	chmod("other", 0640);
 	expect("a file's attributes", reported(all), 0);
 	chmod(".", 0750);
 	expect("its own attributes", reported(all), NOTE_ATTRIB);
+	/* a directory in it goes: fewer links, but the directory is still there */
+	struct stat with, without;
+	stat(".", &with);
+	rmdir("sub");
+	stat(".", &without);
+	expect("this file system counts a directory's links", without.st_nlink < with.st_nlink, true);
+	expect("a directory goes", reported(all), NOTE_WRITE);
+	reported(plain);
+	chmod(".", 0700);
+	expect("its attributes after that", reported(all), NOTE_ATTRIB | NOTE_LINK);
+	expect("nothing for who didn't ask for attributes", reported(plain), 0);
 }
 /* two files change in turn until the kernel keeps no more events; then two others change, and those events are lost */
 static void overflow(void)
@@ -168,6 +181,23 @@ static void overflow(void)
 	append("same", 1);
 	expect("and afterwards", reported(same), NOTE_WRITE | NOTE_EXTEND);
 	expect("nothing more", reported(last) | reported(touched), 0);
+}
+/* bsd/vfs/kpi_vfs.c, VNOP_REMOVE(): NOTE_DELETE | NOTE_LINK, whatever other names the file has */
+static void names(void)
+{
+	append("one", 1);
+	const int fd = watch("one", ALL);
+	link("one", "two");
+	expect("a second name", reported(fd) & ~NOTE_ATTRIB, NOTE_LINK);
+	unlink("one");
+	expect("one of two names goes", reported(fd) & ~NOTE_ATTRIB, NOTE_DELETE | NOTE_LINK);
+	append("two", 1);
+	expect("a write afterwards", reported(fd), NOTE_WRITE | NOTE_EXTEND);
+	const int out = open("two", O_WRONLY | O_APPEND);
+	unlink("two");
+	expect("the last name goes", reported(fd) & ~NOTE_ATTRIB, NOTE_DELETE | NOTE_LINK);
+	(void) !write(out, "x", 1);
+	expect("a write to a file without a name", reported(fd), NOTE_WRITE | NOTE_EXTEND);
 }
 '''
 
@@ -224,7 +254,8 @@ class VnodeWatches(unittest.TestCase):
         cls.tmp.cleanup()
 
     def check(self, case):
-        with tempfile.TemporaryDirectory() as files:
+        # (not every file system counts a directory's links; tmpfs does)
+        with tempfile.TemporaryDirectory(dir='/dev/shm' if os.path.isdir('/dev/shm') else None) as files:
             run = subprocess.run([str(self.binary), files, case], capture_output=True, text=True, timeout=20,
                                  env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr[-3000:])
@@ -240,6 +271,9 @@ class VnodeWatches(unittest.TestCase):
 
     def test_more_events_than_the_kernel_keeps(self):
         self.check('overflow')
+
+    def test_deleted_names(self):
+        self.check('names')
 
 
 if __name__ == '__main__':
