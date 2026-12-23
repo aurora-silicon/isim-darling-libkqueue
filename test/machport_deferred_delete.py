@@ -219,11 +219,14 @@ static bool server_takes(void)
 	return false;
 }
 static uint32_t kind = dserver_kqchan_mach_port_event_processed, result = MACH_MSG_SUCCESS;
+static bool vanished; /* the port's receive right is gone: the event says only that */
 static void server_sends(void)
 {
 	pthread_mutex_lock(&server_lock);
 	dserver_kqchan_mach_port_event_t event = { .header = { dserver_kqchan_msgnum_mach_port_event, 0 }, .kind = kind, .sequence = shared->sequence,
 		.kev = { .fflags = result, .data = 4, .ext = { buffer, 4 } } };
+	if (vanished)
+		event.kev = (struct dserver_kev) { .flags = EV_DISPATCH2 | EV_ONESHOT | EV_VANISHED };
 	send(server_fd, &event, sizeof(event), MSG_NOSIGNAL);
 	taking = false;
 	if (detach_waits)
@@ -244,7 +247,7 @@ static void* waiter(void* unused)
 		struct timespec wait = { 0, 200000000 };
 		int n = kevent64(0, NULL, 0, out, 4, 0, &wait);
 		for (int i = 0; i < n; i++) {
-			if (out[i].ident != PORT || out[i].udata != UDATA || *(uint32_t*) (uintptr_t) out[i].ext[0] != BUFFER)
+			if (out[i].ident != PORT || out[i].udata != UDATA || (vanished ? !(out[i].flags & EV_VANISHED) : *(uint32_t*) (uintptr_t) out[i].ext[0] != BUFFER))
 				__atomic_add_fetch(&wrong, 1, __ATOMIC_ACQ_REL);
 			__atomic_store_n(&last_flags, out[i].flags, __ATOMIC_RELEASE);
 			__atomic_add_fetch(&events, 1, __ATOMIC_ACQ_REL);
@@ -290,6 +293,12 @@ static void run(const char* what, int before)
 		expect("events", count(before + 1) - before, 1);
 	} else
 		pthread_create(&later, NULL, sends_later, NULL);
+	if (!strcmp(what, "reported")) {
+		pthread_join(later, NULL);
+		expect("events", count(before + 1) - before, 1);
+		expect("the owner's delete", change(EV_DELETE | EV_ENABLE), 0);
+		return;
+	}
 	if (!strcmp(what, "nothing taken")) {
 		expect("delete", change(EV_DELETE), 0);
 		pthread_join(later, NULL);
@@ -325,7 +334,8 @@ int main(int argc, char** argv)
 
 	alarm(15);
 	kinds = !strcmp(argv[2], "reply") ? EV_DISPATCH2 | EV_ONESHOT | EV_VANISHED : !strcmp(argv[2], "channel") ? EV_DISPATCH2 : 0;
-	if (argc > 3)
+	vanished = argc > 3 && !strcmp(argv[3], "vanished");
+	if (argc > 3 && !vanished)
 		*(!strcmp(argv[3], "none") ? &kind : &result) = !strcmp(argv[3], "none") ? dserver_kqchan_mach_port_event_none : MACH_RCV_TOO_LARGE;
 	pthread_once(&epevt_once, tls_setup);
 	tracing_mutex_init(&the_kq.kq_mtx, NULL);
@@ -398,6 +408,12 @@ class DeferredDelete(unittest.TestCase):
 
     def test_the_server_found_nothing(self):
         self.check('nothing taken', 'none')
+
+    def test_no_word_of_a_dead_port_after_the_deletion(self):
+        self.check('nothing taken', 'vanished')
+
+    def test_a_dead_port_is_reported(self):
+        self.check('reported', 'vanished')
 
     def test_the_message_is_still_in_the_port(self):
         self.check('nothing taken', 'too large')

@@ -107,12 +107,12 @@ mp_enabled(const struct knote *kn)
 /*
  * Whether an event took the message off the port: the knote asked for MACH_RCV_MSG and the
  * message was not left queued for being too large (MACH_RCV_LARGE, which is implied when the
- * knote has no buffer of its own).
+ * knote has no buffer of its own). EV_VANISHED says that the port is gone, and brings no message.
  */
 static int
-mp_event_consumed(const struct knote *kn, uint32_t fflags)
+mp_event_consumed(const struct knote *kn, uint16_t flags, uint32_t fflags)
 {
-    if (!(kn->kev.fflags & MACH_RCV_MSG))
+    if ((flags & EV_VANISHED) || !(kn->kev.fflags & MACH_RCV_MSG))
         return 0;
     if (fflags == MACH_RCV_TOO_LARGE && ((kn->kev.fflags & MACH_RCV_LARGE) || kn->kev.ext[1] == 0))
         return 0;
@@ -134,7 +134,7 @@ mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, c
     ev->fflags = fflags;
     ev->data = data;
     memcpy(ev->ext, ext, sizeof(ev->ext));
-    ev->consumed = mp_event_consumed(kn, fflags);
+    ev->consumed = mp_event_consumed(kn, flags, fflags);
 
     *kn->kn_mp.pending_tail = ev;
     kn->kn_mp.pending_tail = &ev->next;
