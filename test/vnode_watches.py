@@ -107,6 +107,34 @@ static void instance(void)
 	expect("closed in a started program", fcntl(ifd, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
 	expect("never waits", fcntl(ifd, F_GETFL) & O_NONBLOCK, O_NONBLOCK);
 }
+/* what happens to a file in a watched directory reaches the directory's watch only when the file comes or goes */
+static bool woken(int fd)
+{
+	struct pollfd p = { .fd = the_kq.kq_id, .events = POLLIN };
+	const bool woken = poll(&p, 1, 0) > 0;
+	expect("reported", reported(fd), 0);
+	return woken;
+}
+static void directory(void)
+{
+	append("file", 1);
+	const int plain = watch(".", NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE);
+	append("file", 3);
+	expect("a write wakes the process", woken(plain), false);
+	unlink("file");
+	expect("the file goes", reported(plain), NOTE_WRITE);
+	append("file", 0);
+	expect("the file comes", reported(plain), NOTE_WRITE);
+	rename("file", "other");
+	expect("the file gets another name", reported(plain), NOTE_WRITE);
+	mkdir("sub", 0700);
+	expect("a directory comes", reported(plain), NOTE_WRITE);
+	const int all = watch(".", ALL);
+	chmod("other", 0640);
+	expect("a file's attributes", reported(all), 0);
+	chmod(".", 0750);
+	expect("its own attributes", reported(all), NOTE_ATTRIB);
+}
 '''
 
 MAIN = r'''
@@ -172,6 +200,9 @@ class VnodeWatches(unittest.TestCase):
 
     def test_the_instance(self):
         self.check('instance')
+
+    def test_a_file_in_a_watched_directory(self):
+        self.check('directory')
 
 
 if __name__ == '__main__':

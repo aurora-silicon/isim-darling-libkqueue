@@ -107,6 +107,9 @@ inotify_event_dump(struct inotify_event *evt)
 #define IN_CLOEXEC 02000000  /* Linux's O_CLOEXEC; Darling's header doesn't have it */
 #endif
 
+/* an entry of a watched directory added, removed or renamed */
+#define VN_ENTRY (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)
+
 struct vn_watch {
     struct knote *kn;
     int wd;            /* inotify watch descriptor, -1 once inotify dropped it (IN_IGNORED) */
@@ -193,21 +196,20 @@ vn_find(struct evfilt_data *d, struct knote *kn)
 static uint32_t
 vn_mask(struct knote *kn)
 {
-    struct stat dsb;
+    struct stat sb;
     uint32_t mask = 0;
 
     /* not IN_CLOSE: the watch is on the inode, so any process closing the file fired it; close() drops our knotes */
     if (kn->kev.fflags & NOTE_DELETE)
         mask |= IN_ATTRIB | IN_DELETE_SELF;
+    /* on a directory, XNU's NOTE_WRITE is an entry added, removed or renamed. IN_MODIFY there would be every write to
+       every file in it. */
     if (kn->kev.fflags & (NOTE_WRITE | NOTE_EXTEND))
-        mask |= IN_MODIFY | IN_ATTRIB;
+        mask |= (fstat(kn->kev.ident, &sb) == 0 && S_ISDIR(sb.st_mode)) ? VN_ENTRY : IN_MODIFY | IN_ATTRIB;
     if (kn->kev.fflags & (NOTE_ATTRIB | NOTE_LINK))
         mask |= IN_ATTRIB;
     if (kn->kev.fflags & NOTE_RENAME)
         mask |= IN_MOVE_SELF;
-    /* on a directory, XNU's NOTE_WRITE is an entry added, removed or renamed */
-    if ((kn->kev.fflags & NOTE_WRITE) && fstat(kn->kev.ident, &dsb) == 0 && S_ISDIR(dsb.st_mode))
-        mask |= IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
     /* inotify needs some event; copyout drops events no requested fflag covers. Always IN_DELETE_SELF: the watch
        is shared, and a file's last knote must still learn that it is gone. */
     return (mask | IN_DELETE_SELF);
@@ -267,6 +269,8 @@ vn_drain(struct evfilt_data *d)
                     w->wd = -1;
                     continue;
                 }
+                if (ev->len > 0 && !(ev->mask & VN_ENTRY))
+                    continue;  /* a child's own data or attributes: of no interest to a directory's watch */
                 if (ev->len > 0)
                     w->child |= ev->mask;
                 else
@@ -309,9 +313,7 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
     dst->data = 0;
     dst->fflags = 0; /* what happened, not every requested flag */
 
-    /* an entry of a watched directory added, removed or renamed is a write of the directory; a child's own data or
-       attributes changing is not */
-    if ((child & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) && (src->kev.fflags & NOTE_WRITE))
+    if ((child & VN_ENTRY) && (src->kev.fflags & NOTE_WRITE))
         dst->fflags |= NOTE_WRITE;
 
     if ((self & (IN_ATTRIB | IN_MODIFY)) && fstat(src->kev.ident, &sb) == 0) {
