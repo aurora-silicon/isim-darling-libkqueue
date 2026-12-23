@@ -183,6 +183,29 @@ static void overflow(void)
 	expect("and afterwards", reported(same), NOTE_WRITE | NOTE_EXTEND);
 	expect("nothing more", reported(last) | reported(touched), 0);
 }
+/* a file is written and then loses its name; the second event is lost, and the first one is looked at after both */
+static void overtaken(void)
+{
+	append("file", 1);
+	link("file", "other");
+	const int fd = watch("file", ALL);
+	struct evfilt_data* d = the_kq.kq_filt[~EVFILT_VNODE].kf_data;
+	struct vn_watch* w = &d->w[0];
+	char events[4096];
+
+	append("file", 1);
+	unlink("file");
+	(void) !read(d->ifd, events, sizeof(events)); /* the kernel's queue is empty: what comes now is this test's */
+	w->self = IN_MODIFY;
+	vn_raise(w);
+	expect("the write", reported(fd), NOTE_WRITE | NOTE_EXTEND);
+	w->lost = true;
+	vn_raise(w);
+	expect("the name that got lost", reported(fd) & (NOTE_DELETE | NOTE_LINK), NOTE_DELETE | NOTE_LINK);
+	w->lost = true;
+	vn_raise(w);
+	expect("the next loss", reported(fd), 0);
+}
 /* bsd/vfs/kpi_vfs.c, VNOP_REMOVE(): NOTE_DELETE | NOTE_LINK, whatever other names the file has */
 static void names(void)
 {
@@ -272,6 +295,9 @@ class VnodeWatches(unittest.TestCase):
 
     def test_more_events_than_the_kernel_keeps(self):
         self.check('overflow')
+
+    def test_a_lost_event_behind_one_that_came(self):
+        self.check('overtaken')
 
     def test_deleted_names(self):
         self.check('names')

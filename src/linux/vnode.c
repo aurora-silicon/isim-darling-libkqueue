@@ -342,6 +342,9 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
            goes, so that is reported once more after a loss.) */
         if (w->lost && (VN_CTIME(&sb).tv_sec != w->ctime.tv_sec || VN_CTIME(&sb).tv_nsec != w->ctime.tv_nsec))
             self |= IN_MODIFY | IN_ATTRIB;
+        /* an older event may have been looked at after the change that got lost: then only the number of names tells */
+        if (w->lost && !S_ISDIR(sb.st_mode) && sb.st_nlink != src->data.vnode.nlink)
+            self |= IN_ATTRIB;
         w->ctime = VN_CTIME(&sb);
         if (self & IN_ATTRIB) {
             /*
