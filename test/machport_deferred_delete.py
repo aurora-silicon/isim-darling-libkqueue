@@ -1,7 +1,9 @@
 """EVFILT_MACHPORT: a knote stays while its event is on its way, however often its deletion is asked for.
 
 A deletion that gets EINPROGRESS is deferred: the event still comes, and until the owner has it libdispatch keeps the
-source. It may ask again before that, and takes every other answer for "deleted" and frees the source.
+source. It may ask again before that, and takes every other answer for "deleted" and frees the source. The event says
+that it is the last one (EV_ONESHOT): only then does libdispatch end a canceled Mach channel. It doesn't say EV_DELETE,
+which would mean that the knote is gone, and its owner would never delete it.
 
 The moment is hard to hit with a real server (machport-late-delete.c tries). Here libkqueue's own sources run on Linux
 with a stand-in for darlingserver that takes the message first and sends the event later, with the deletion in between.
@@ -234,7 +236,7 @@ static void* sends_later(void* unused) { usleep(30000); server_sends(); return N
 /* the program: one thread waits for events, the other one adds and deletes */
 #define PORT 0x903
 #define UDATA 0x7000
-static int kinds, events, wrong, stop;
+static int kinds, events, wrong, stop, last_flags;
 static void* waiter(void* unused)
 {
 	while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) {
@@ -244,6 +246,7 @@ static void* waiter(void* unused)
 		for (int i = 0; i < n; i++) {
 			if (out[i].ident != PORT || out[i].udata != UDATA || *(uint32_t*) (uintptr_t) out[i].ext[0] != BUFFER)
 				__atomic_add_fetch(&wrong, 1, __ATOMIC_ACQ_REL);
+			__atomic_store_n(&last_flags, out[i].flags, __ATOMIC_RELEASE);
 			__atomic_add_fetch(&events, 1, __ATOMIC_ACQ_REL);
 		}
 	}
@@ -306,6 +309,9 @@ static void run(const char* what, int before)
 	if (late)
 		pthread_join(later, NULL);
 	expect("events", count(before + 1) - before, 1);
+	/* the event says that it is the last one, unless it came before anyone asked for the deletion; a reply's always does */
+	const int last = strcmp(what, "delivered") ? EV_ONESHOT : kinds & EV_ONESHOT;
+	expect("the event's flags", last_flags & (EV_DISPATCH2 | EV_DELETE | EV_ONESHOT), EV_DISPATCH2 | last);
 	expect("delete with the event at hand", change(EV_DELETE), EINPROGRESS);
 	expect("the owner's delete", change(EV_DELETE | EV_ENABLE), 0);
 	expect("delete after the end", change(EV_DELETE), ENOENT);

@@ -461,6 +461,14 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
     if ((pending = mp_pop_event(kn)) != NULL) {
         mp_apply(dst, qos, pending->flags, pending->fflags, pending->data, pending->ext);
         free(pending);
+        /*
+         * The owner wants the knote deleted and got EINPROGRESS: this is the last event, and it says so, as XNU's
+         * last event does. Without EV_ONESHOT libdispatch doesn't ask for the deletion again when it has the event
+         * of a canceled Mach channel, and the cancellation never ends. Not EV_DELETE: the knote is still there, and
+         * its owner deletes it (EV_DELETE|EV_ENABLE).
+         */
+        if ((kn->kn_flags & KNFL_DEFER_DELETE) && (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2)
+            dst->flags |= EV_DISPATCH2 | EV_ONESHOT;
         return (0);
     }
 
