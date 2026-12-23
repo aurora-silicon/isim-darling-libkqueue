@@ -35,6 +35,8 @@
 
 #include "private.h"
 
+extern void mach_msg_destroy(mach_msg_header_t *); /* (mach/mach.h) */
+
 /*
  * Messages are received together with the event (MACH_RCV_MSG in fflags) into this
  * per-knote buffer, like XNU receives into a workqueue thread's stack. It used to be
@@ -151,6 +153,18 @@ mp_pop_event(struct knote *kn)
             kn->kn_mp.pending_tail = &kn->kn_mp.pending;
     }
     return ev;
+}
+
+/*
+ * Drops an event that nobody will get. Its message is off the port, so its rights and memory have to be given back here:
+ * whoever waits for the answer to it would wait forever. (On XNU the message would still be in the port, and go with it.)
+ */
+static void
+mp_destroy_event(struct linux_machport_event *ev)
+{
+    if (ev->consumed && ev->fflags == MACH_MSG_SUCCESS && ev->ext[0] != 0)
+        mach_msg_destroy((mach_msg_header_t *) (uintptr_t) ev->ext[0]);
+    free(ev);
 }
 
 /* Drops the pending events that did not take a message; returns whether any are left. */
@@ -625,8 +639,13 @@ mp_unlist(struct knote *kn)
 {
     struct linux_machport_event *ev;
 
-    while ((ev = mp_pop_event(kn)) != NULL)
-        free(ev);
+    while ((ev = mp_pop_event(kn)) != NULL) {
+        /* the receive buffer has the message of the newest one; a forked child has the parent's events, but none of its rights */
+        if (kn->kn_mp.pending == NULL && kn->kn_kq->kq_id >= 0)
+            mp_destroy_event(ev);
+        else
+            free(ev);
+    }
     if (kn->kn_mp.flags & MP_LISTED) {
         LIST_REMOVE(kn, kn_mp.entries);
         kn->kn_mp.flags &= ~MP_LISTED;

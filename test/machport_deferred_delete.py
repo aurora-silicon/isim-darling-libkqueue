@@ -71,6 +71,8 @@ int kevent64(int, const struct kevent64_s*, int, struct kevent64_s*, int, unsign
 #define NOTE_TRIGGER 0x01000000
 ''',
     'mach/message.h': r'''
+#include <stdint.h>
+typedef struct { uint32_t bits; } mach_msg_header_t;
 #define MACH_MSG_SUCCESS 0
 #define MACH_RCV_MSG 2
 #define MACH_RCV_LARGE 4
@@ -237,7 +239,13 @@ static void* sends_later(void* unused) { usleep(30000); server_sends(); return N
 /* the program: one thread waits for events, the other one adds and deletes */
 #define PORT 0x903
 #define UDATA 0x7000
-static int kinds, events, wrong, stop, last_flags;
+static int kinds, events, wrong, stop, last_flags, destroyed;
+void mach_msg_destroy(mach_msg_header_t* message)
+{
+	if (message->bits != BUFFER)
+		__atomic_add_fetch(&wrong, 1, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(&destroyed, 1, __ATOMIC_ACQ_REL);
+}
 static void* waiter(void* unused)
 {
 	while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) {
@@ -278,6 +286,7 @@ static void run(const char* what, int before)
 {
 	pthread_t later;
 	const bool late = !strcmp(what, "late");
+	const int gone = destroyed;
 
 	expect("add", change(EV_ADD | EV_ENABLE), 0);
 	if (!strcmp(what, "none")) {
@@ -303,6 +312,8 @@ static void run(const char* what, int before)
 		expect("the owner's delete", change(EV_DELETE | (kinds ? EV_ENABLE : 0)), 0);
 		pthread_join(later, NULL);
 		expect("events", count(before + wanted) - before, wanted);
+		/* a message that nobody gets gives its rights back: somebody may wait for the answer */
+		expect("messages destroyed", destroyed - gone, 1 - wanted);
 		return;
 	}
 	expect("delete", change(EV_DELETE), EINPROGRESS);
@@ -317,6 +328,7 @@ static void run(const char* what, int before)
 	expect("the owner's delete", change(EV_DELETE | EV_ENABLE), 0);
 	expect("delete after the end", change(EV_DELETE), ENOENT);
 	expect("events after the end", count(before + 1) - before, 1);
+	expect("messages destroyed", destroyed - gone, 0);
 }
 
 int main(int argc, char** argv)
