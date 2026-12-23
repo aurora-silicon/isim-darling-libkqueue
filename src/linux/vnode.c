@@ -107,6 +107,12 @@ inotify_event_dump(struct inotify_event *evt)
 #define IN_CLOEXEC 02000000  /* Linux's O_CLOEXEC; Darling's header doesn't have it */
 #endif
 
+#ifdef __APPLE__
+#define VN_CTIME(sb) ((sb)->st_ctimespec)
+#else
+#define VN_CTIME(sb) ((sb)->st_ctim)
+#endif
+
 /* an entry of a watched directory added, removed or renamed */
 #define VN_ENTRY (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)
 
@@ -115,6 +121,8 @@ struct vn_watch {
     int wd;            /* inotify watch descriptor, -1 once inotify dropped it (IN_IGNORED) */
     uint32_t self;     /* pending inotify events on the file itself */
     uint32_t child;    /* pending events naming an entry of the watched directory */
+    bool lost;         /* events were lost: compare the file with ctime */
+    struct timespec ctime;
 };
 
 struct evfilt_data {
@@ -240,12 +248,20 @@ vn_epoll(struct filter *filt, struct knote *kn, int op)
     return (0);
 }
 
+static void
+vn_raise(struct vn_watch *w)
+{
+    uint64_t one = 1;
+
+    if (w->kn->kdata.kn_eventfd >= 0)
+        (void) !write(w->kn->kdata.kn_eventfd, &one, sizeof(one));
+}
+
 /* drain the instance: pending masks for every knote on each event's watch, and raise their eventfds */
 static void
 vn_drain(struct evfilt_data *d)
 {
     char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-    uint64_t one = 1;
     ssize_t n;
     int i;
 
@@ -259,10 +275,14 @@ vn_drain(struct evfilt_data *d)
             struct inotify_event *ev = (struct inotify_event *) p;
             p += sizeof(*ev) + ev->len;
             dbg_printf("inotify event: %s", inotify_event_dump(ev));
-            if (ev->wd < 0)  /* IN_Q_OVERFLOW */
-                continue;
             for (i = 0; i < d->nw; i++) {
                 struct vn_watch *w = &d->w[i];
+                if (ev->mask & IN_Q_OVERFLOW) {
+                    /* events were lost, and nobody knows whose: each watch looks whether its file has changed */
+                    w->lost = true;
+                    vn_raise(w);
+                    continue;
+                }
                 if (w->wd != ev->wd)
                     continue;
                 if (ev->mask & IN_IGNORED) {
@@ -275,8 +295,7 @@ vn_drain(struct evfilt_data *d)
                     w->child |= ev->mask;
                 else
                     w->self |= ev->mask;
-                if (w->kn->kdata.kn_eventfd >= 0)
-                    (void) !write(w->kn->kdata.kn_eventfd, &one, sizeof(one));
+                vn_raise(w);
             }
         }
     }
@@ -300,7 +319,7 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
     if (src->kdata.kn_eventfd >= 0)
         (void) !read(src->kdata.kn_eventfd, &cnt, sizeof(cnt));
     w = vn_find(d, src);
-    if (w == NULL || (w->self | w->child) == 0) {
+    if (w == NULL || ((w->self | w->child) == 0 && !w->lost)) {
         /* nothing pending (another thread's kevent() took it) */
         dst->filter = EVFILT_DROP;
         return (0);
@@ -316,7 +335,12 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
     if ((child & VN_ENTRY) && (src->kev.fflags & NOTE_WRITE))
         dst->fflags |= NOTE_WRITE;
 
-    if ((self & (IN_ATTRIB | IN_MODIFY)) && fstat(src->kev.ident, &sb) == 0) {
+    if (((self & (IN_ATTRIB | IN_MODIFY)) || w->lost) && fstat(src->kev.ident, &sb) == 0) {
+        /* any change moves ctime, opening and reading don't. (A directory's is not looked at when an entry comes or
+           goes, so that is reported once more after a loss.) */
+        if (w->lost && (VN_CTIME(&sb).tv_sec != w->ctime.tv_sec || VN_CTIME(&sb).tv_nsec != w->ctime.tv_nsec))
+            self |= IN_MODIFY | IN_ATTRIB;
+        w->ctime = VN_CTIME(&sb);
         if (sb.st_nlink == 0 && (src->kev.fflags & NOTE_DELETE))
             dst->fflags |= NOTE_DELETE;
         if (sb.st_nlink != src->data.vnode.nlink && (src->kev.fflags & NOTE_LINK))
@@ -326,6 +350,7 @@ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED
         src->data.vnode.nlink = sb.st_nlink;
         src->data.vnode.size = sb.st_size;
     }
+    w->lost = false;
     if ((self & IN_MODIFY) && (src->kev.fflags & NOTE_WRITE))
         dst->fflags |= NOTE_WRITE;
     if ((self & IN_ATTRIB) && (src->kev.fflags & NOTE_ATTRIB))
@@ -389,6 +414,7 @@ evfilt_vnode_knote_create(struct filter *filt, struct knote *kn)
     memset(w, 0, sizeof(*w));
     w->kn = kn;
     w->wd = (int) wd;
+    w->ctime = VN_CTIME(&sb);
     if (vn_epoll(filt, kn, EPOLL_CTL_ADD) < 0) {
         e = errno;
         evfilt_vnode_knote_delete(filt, kn);

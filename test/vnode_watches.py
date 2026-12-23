@@ -62,19 +62,20 @@ static int watch(const char* path, uint32_t fflags)
 	expect("a watch", kevent64(0, &ch, 1, NULL, 0, 0, NULL), 0);
 	return fd;
 }
-/* what the watch of fd reports until nothing more comes */
+/* what the watch of fd has reported since the last look, once nothing more comes */
 static uint32_t reported(int fd)
 {
-	uint32_t all = 0;
+	static uint32_t seen[256];
 	for (int quiet = 0; quiet < 2; ) {
 		struct kevent64_s out[8];
 		struct timespec wait = { 0, 20000000 };
 		const int n = kevent64(0, NULL, 0, out, 8, 0, &wait);
 		for (int i = 0; i < n; i++)
-			if ((int) out[i].ident == fd)
-				all |= out[i].fflags;
+			seen[out[i].ident] |= out[i].fflags;
 		quiet = n > 0 ? 0 : quiet + 1;
 	}
+	const uint32_t all = seen[fd];
+	seen[fd] = 0;
 	return all;
 }
 static void append(const char* path, int times)
@@ -134,6 +135,39 @@ static void directory(void)
 	expect("a file's attributes", reported(all), 0);
 	chmod(".", 0750);
 	expect("its own attributes", reported(all), NOTE_ATTRIB);
+}
+/* two files change in turn until the kernel keeps no more events; then two others change, and those events are lost */
+static void overflow(void)
+{
+	int most = 16384, a, b;
+	FILE* limit = fopen("/proc/sys/fs/inotify/max_queued_events", "r");
+	if (limit != NULL) {
+		(void) !fscanf(limit, "%d", &most);
+		fclose(limit);
+	}
+	append("a", 1);
+	append("b", 1);
+	append("last", 1);
+	append("touched", 1);
+	append("same", 1);
+	watch("a", NOTE_WRITE);
+	watch("b", NOTE_WRITE);
+	const int last = watch("last", NOTE_WRITE), touched = watch("touched", ALL), same = watch("same", ALL);
+	a = open("a", O_WRONLY);
+	b = open("b", O_WRONLY);
+	for (int i = 0; i <= most / 2; i++) {
+		(void) !pwrite(a, "x", 1, 0);
+		(void) !pwrite(b, "x", 1, 0);
+	}
+	append("last", 1);
+	utimensat(AT_FDCWD, "touched", NULL, 0);
+	close(open("same", O_RDONLY));
+	expect("the change that got lost", reported(last), NOTE_WRITE);
+	expect("the touch that got lost", reported(touched), NOTE_WRITE | NOTE_ATTRIB);
+	expect("a file that did not change", reported(same), 0);
+	append("same", 1);
+	expect("and afterwards", reported(same), NOTE_WRITE | NOTE_EXTEND);
+	expect("nothing more", reported(last) | reported(touched), 0);
 }
 '''
 
@@ -203,6 +237,9 @@ class VnodeWatches(unittest.TestCase):
 
     def test_a_file_in_a_watched_directory(self):
         self.check('directory')
+
+    def test_more_events_than_the_kernel_keeps(self):
+        self.check('overflow')
 
 
 if __name__ == '__main__':
