@@ -68,6 +68,7 @@ linux_kqueue_init(struct kqueue *kq)
     }
 
     LIST_INIT(&kq->kq_machports);
+    LIST_INIT(&kq->kq_last);
     LIST_INIT(&kq->kq_mp_waiters);
     kq->kq_mp_wakefd = -1;
     kq->kq_mp_wake_raised = 0;
@@ -250,6 +251,23 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
         ev = &epevt_get()[i];
         kn = (struct knote *) ev->data.ptr;
         event = eventlist;
+#ifdef DARLING
+        /* x86Sim: the event that XNU's knote_process() makes for a knote whose deletion was deferred */
+        if ((kn->kn_flags & (KNFL_LAST_EVENT | KNFL_KNOTE_DELETED)) == KNFL_LAST_EVENT) {
+            memset(event, 0, sizeof(*event));
+            event->ident = kn->kev.ident;
+            event->filter = kn->kev.filter;
+            event->flags = EV_DISPATCH2 | EV_ONESHOT | EV_DELETE;
+            event->udata = kn->kev.udata;
+            if (event_qos) {
+                event_qos[event - first_event].ext[2] = 0;
+                event_qos[event - first_event].qos = kn->kev.qos;
+            }
+            eventlist++;
+            knote_delete(&kq->kq_filt[~(kn->kev.filter)], kn);
+            continue;
+        }
+#endif
         /*
          * The knote may have been deleted or disabled by another thread
          * after epoll_wait() returned it. Such a knote must not be

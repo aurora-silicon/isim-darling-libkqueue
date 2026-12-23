@@ -71,6 +71,8 @@ int kevent64(int, const struct kevent64_s*, int, struct kevent64_s*, int, unsign
 #define NOTE_TRIGGER 0x01000000
 ''',
     'mach/message.h': r'''
+#include <stdint.h>
+typedef struct { uint32_t bits; } mach_msg_header_t;
 #define MACH_MSG_SUCCESS 0
 #define MACH_RCV_MSG 2
 #define MACH_RCV_LARGE 4
@@ -239,7 +241,13 @@ static void* sends_later(void* unused) { usleep(30000); server_sends(); return N
 /* the program: one thread waits for events, the other one adds and deletes */
 #define PORT 0x903
 #define UDATA 0x7000
-static int kinds, events, wrong, stop, last_flags;
+static int kinds, events, wrong, stop, last_flags, destroyed;
+void mach_msg_destroy(mach_msg_header_t* message)
+{
+	if (message->bits != BUFFER)
+		__atomic_add_fetch(&wrong, 1, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(&destroyed, 1, __ATOMIC_ACQ_REL);
+}
 static void* waiter(void* unused)
 {
 	while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) {
@@ -247,7 +255,8 @@ static void* waiter(void* unused)
 		struct timespec wait = { 0, 200000000 };
 		int n = kevent64(0, NULL, 0, out, 4, 0, &wait);
 		for (int i = 0; i < n; i++) {
-			if (out[i].ident != PORT || out[i].udata != UDATA || (vanished ? !(out[i].flags & EV_VANISHED) : *(uint32_t*) (uintptr_t) out[i].ext[0] != BUFFER))
+			if (out[i].ident != PORT || out[i].udata != UDATA || ((out[i].flags & EV_DELETE) ? out[i].ext[0] != 0 || out[i].fflags != 0 || out[i].data != 0
+					: vanished ? !(out[i].flags & EV_VANISHED) : *(uint32_t*) (uintptr_t) out[i].ext[0] != BUFFER))
 				__atomic_add_fetch(&wrong, 1, __ATOMIC_ACQ_REL);
 			__atomic_store_n(&last_flags, out[i].flags, __ATOMIC_RELEASE);
 			__atomic_add_fetch(&events, 1, __ATOMIC_ACQ_REL);
@@ -267,6 +276,16 @@ static int count(int wanted)
 	usleep(50000); /* and no more */
 	return __atomic_load_n(&events, __ATOMIC_ACQUIRE);
 }
+static pthread_t waiting;
+static int enable; /* 1: the source is enabled after its deletion was deferred, 2: and deleted before its last event is out */
+static void quiet(bool yes)
+{
+	__atomic_store_n(&stop, yes, __ATOMIC_RELEASE);
+	if (yes)
+		pthread_join(waiting, NULL);
+	else
+		pthread_create(&waiting, NULL, waiter, NULL);
+}
 static int failed;
 static void expect(const char* what, int got, int wanted)
 {
@@ -280,6 +299,7 @@ static void run(const char* what, int before)
 {
 	pthread_t later;
 	const bool late = !strcmp(what, "late");
+	const int gone = destroyed;
 
 	expect("add", change(EV_ADD | EV_ENABLE), 0);
 	if (!strcmp(what, "none")) {
@@ -311,6 +331,8 @@ static void run(const char* what, int before)
 		expect("the owner's delete", change(EV_DELETE | (kinds ? EV_ENABLE : 0)), 0);
 		pthread_join(later, NULL);
 		expect("events", count(before + wanted) - before, wanted);
+		/* a message that nobody gets gives its rights back: somebody may wait for the answer */
+		expect("messages destroyed", destroyed - gone, 1 - wanted);
 		return;
 	}
 	expect("delete", change(EV_DELETE), EINPROGRESS);
@@ -321,22 +343,44 @@ static void run(const char* what, int before)
 	/* the event says that it is the last one, unless it came before anyone asked for the deletion; a reply's always does */
 	const int last = strcmp(what, "delivered") ? EV_ONESHOT : kinds & EV_ONESHOT;
 	expect("the event's flags", last_flags & (EV_DISPATCH2 | EV_DELETE | EV_ONESHOT), EV_DISPATCH2 | last);
+	if (!strcmp(what, "delivered") && enable) {
+		/* the thread that had the event is done with it, and enables a source that is canceled: one more event ends it */
+		if (enable == 2)
+			quiet(true);
+		expect("the late enable", change(EV_ENABLE), 0);
+		if (enable == 2) {
+			/* its owner may delete it before that */
+			expect("another one", change(EV_ENABLE), 0);
+			expect("delete", change(EV_DELETE), 0);
+			quiet(false);
+		}
+		expect("events with the last one", count(before + 3 - enable) - before, 3 - enable);
+		if (enable == 1)
+			expect("the last event's flags", last_flags, EV_DISPATCH2 | EV_DELETE | EV_ONESHOT);
+		expect("delete after the last event", change(EV_DELETE), ENOENT);
+		return;
+	}
 	expect("delete with the event at hand", change(EV_DELETE), EINPROGRESS);
 	expect("the owner's delete", change(EV_DELETE | EV_ENABLE), 0);
 	expect("delete after the end", change(EV_DELETE), ENOENT);
 	expect("events after the end", count(before + 1) - before, 1);
+	expect("messages destroyed", destroyed - gone, 0);
 }
 
 int main(int argc, char** argv)
 {
 	struct filter* filt = &the_kq.kq_filt[~EVFILT_MACHPORT];
-	pthread_t thread;
 
 	alarm(15);
 	kinds = !strcmp(argv[2], "reply") ? EV_DISPATCH2 | EV_ONESHOT | EV_VANISHED : !strcmp(argv[2], "channel") ? EV_DISPATCH2 : 0;
-	vanished = argc > 3 && !strcmp(argv[3], "vanished");
-	if (argc > 3 && !vanished)
-		*(!strcmp(argv[3], "none") ? &kind : &result) = !strcmp(argv[3], "none") ? dserver_kqchan_mach_port_event_none : MACH_RCV_TOO_LARGE;
+	if (argc > 3 && !strcmp(argv[3], "none"))
+		kind = dserver_kqchan_mach_port_event_none;
+	else if (argc > 3 && !strcmp(argv[3], "vanished"))
+		vanished = true;
+	else if (argc > 3 && !strncmp(argv[3], "enable", 6))
+		enable = argv[3][6] ? 2 : 1;
+	else if (argc > 3)
+		result = MACH_RCV_TOO_LARGE;
 	pthread_once(&epevt_once, tls_setup);
 	tracing_mutex_init(&the_kq.kq_mtx, NULL);
 	the_kq.kq_id = epoll_create1(0);
@@ -345,12 +389,11 @@ int main(int argc, char** argv)
 	*filt = evfilt_machport;
 	filt->kf_kqueue = &the_kq;
 	pthread_rwlock_init(&filt->kf_knote_mtx, NULL);
-	pthread_create(&thread, NULL, waiter, NULL);
+	quiet(false);
 	/* the same port and source again and again, as libdispatch's freed and reused ones */
 	for (int i = 0; i < 5 && !failed; i++)
 		run(argv[1], events);
-	__atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
-	pthread_join(thread, NULL);
+	quiet(true);
 	expect("wrong events", wrong, 0);
 	return failed;
 }
@@ -402,6 +445,12 @@ class DeferredDelete(unittest.TestCase):
 
     def test_event_delivered(self):
         self.check('delivered')
+
+    def test_enabled_after_the_deletion_was_deferred(self):
+        self.check('delivered', 'enable')
+
+    def test_deleted_before_the_last_event(self):
+        self.check('delivered', 'enable, delete')
 
     def test_no_event(self):
         self.check('none')

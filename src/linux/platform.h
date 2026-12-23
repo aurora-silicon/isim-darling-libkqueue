@@ -102,7 +102,8 @@ struct linux_machport_state {
         int kn_eventfd; \
         int kn_dupfd; \
     } kdata; \
-    struct linux_machport_state kn_mp
+    struct linux_machport_state kn_mp; \
+    LIST_ENTRY(knote) kn_last /* in kq_last */
 
 /*
  * Additional members of struct kqueue
@@ -113,6 +114,7 @@ struct linux_machport_state {
     /* counts linux_kevent_copyout() calls: a knote with two epoll entries reports once per call (socket.c) */ \
     unsigned int kq_copyout_gen; \
     LIST_HEAD(, knote) kq_machports; /* EVFILT_MACHPORT knotes, incl. deleted ones with undelivered events */ \
+    LIST_HEAD(, knote) kq_last; /* knotes of any filter that have only their last event left (KNFL_LAST_EVENT) */ \
     int kq_mp_wakefd; /* eventfd in the epoll set; raised when such knotes have events to deliver */ \
     int kq_mp_wake_raised; \
     LIST_HEAD(, linux_machport_waiter) kq_mp_waiters /* the threads waiting in kevent */
@@ -137,6 +139,10 @@ int     linux_machport_deliverable(struct knote *);
 void    linux_machport_delivered(struct knote *);
 int     linux_machport_event_taken(struct knote *);
 #define knote_event_taken(kn) linux_machport_event_taken(kn)
+int     linux_last_event(struct knote *);
+#define knote_last_event(kn) linux_last_event(kn)
+void    linux_last_event_done(struct knote *);
+#define knote_last_event_done(kn) linux_last_event_done(kn)
 void    linux_machport_after_copyout(struct kqueue *);
 int     linux_machport_is_wake_event(struct kqueue *, struct epoll_event *);
 

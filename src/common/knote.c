@@ -142,6 +142,8 @@ knote_delete(struct filter *filt, struct knote *kn)
     }
     pthread_rwlock_unlock(&filt->kf_knote_mtx);
 
+    if (kn->kn_flags & KNFL_LAST_EVENT)
+        knote_last_event_done(kn);
     filt->kn_delete(filt, kn); //XXX-FIXME check return value
 
     kn->kn_flags |= KNFL_KNOTE_DELETED;

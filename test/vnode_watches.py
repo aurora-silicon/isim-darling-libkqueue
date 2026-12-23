@@ -38,6 +38,7 @@ const struct kqueue_vtable kqops = {
 	.kevent_wait_exit = linux_machport_wait_exit,
 	.kevent_copyout_qos = linux_kevent_copyout_qos,
 };
+void mach_msg_destroy(mach_msg_header_t* message) {} /* (no ports here) */
 static struct kqueue the_kq;
 struct kqueue* kqueue_lookup(int fd) { return &the_kq; }
 void kqueue_addref(struct kqueue* kq) { atomic_inc(&kq->kq_ref); }
