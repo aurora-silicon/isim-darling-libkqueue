@@ -86,6 +86,7 @@ struct eventfd {
 #define KNFL_REGULAR_FILE    (0x02)  /* File descriptor is a regular file */
 #define KNFL_DEFER_DELETE    (0x04)  /* Defer deletion until re-enabled */
 #define KNFL_KNOTE_DELETED   (0x10)  /* The knote object is no longer valid */
+#define KNFL_LAST_EVENT      (0x20)  /* x86Sim: enabled after its deletion was deferred: one event says that it is gone (linux/machport.c) */
 #define KNFL_PARKED          (0x80)  /* x86Sim: epoll entry left disarmed on a never-connected socket (linux/platform.c) */
 
 /*
@@ -119,6 +120,12 @@ struct eventfd {
 /* Whether an event of the knote is on its way that can't be taken back (kevent_copyin_one_qos()) */
 #ifndef knote_event_taken
 #define knote_event_taken(kn) 0
+#endif
+
+/* Gives a knote whose deletion was deferred an event that says that it is gone. False: the platform has no such event */
+#ifndef knote_last_event
+#define knote_last_event(kn) 0
+#define knote_last_event_done(kn) ((void) 0)
 #endif
 
 #define EVFILT_DROP 0

@@ -787,12 +787,36 @@ linux_machport_event_taken(struct knote *kn)
     return (1);
 }
 
+/*
+ * The last event of a knote whose deletion was deferred and that was enabled again (kevent_copyin_one_qos()). No filter has
+ * a source for it, so knotes of all filters use the machinery for events outside of the sockets. The knote stays disabled.
+ */
+int
+linux_last_event(struct knote *kn)
+{
+    if (kn->kn_flags & KNFL_LAST_EVENT)
+        return (1);
+    if (mp_wake_init(kn->kn_kq) < 0)
+        return (0);
+    kn->kn_flags |= KNFL_LAST_EVENT;
+    LIST_INSERT_HEAD(&kn->kn_kq->kq_last, kn, kn_last);
+    mp_wake_raise(kn->kn_kq);
+    return (1);
+}
+
+void
+linux_last_event_done(struct knote *kn)
+{
+    kn->kn_flags &= ~KNFL_LAST_EVENT;
+    LIST_REMOVE(kn, kn_last);
+}
+
 int
 linux_machport_wait_enter(struct kqueue *kq)
 {
     struct linux_machport_waiter *self = mp_waiter_get();
     struct knote *kn;
-    int pending = 0;
+    int pending = !LIST_EMPTY(&kq->kq_last);
 
     if (self != NULL) {
         self->tid = THREAD_ID;
@@ -819,13 +843,35 @@ linux_machport_is_wake_event(struct kqueue *kq, struct epoll_event *ev)
     return ev->data.ptr == (void *) &kq->kq_mp_wakefd;
 }
 
+/* Adds a knote that has an event outside of its socket; returns 0 if there is no room for it in this call. */
+static int
+mp_add_ready(struct epoll_event *epevt, int *nready, int nevents, struct knote *kn)
+{
+    int i;
+
+    for (i = 0; i < *nready; i++) {
+        if (epevt[i].data.ptr == kn)
+            return (1);
+    }
+    if (*nready >= nevents) {
+        /* the next call returns it */
+        mp_wake_raise(kn->kn_kq);
+        return (0);
+    }
+    memset(&epevt[*nready], 0, sizeof(epevt[*nready]));
+    epevt[*nready].events = EPOLLIN;
+    epevt[*nready].data.ptr = kn;
+    (*nready)++;
+    return (1);
+}
+
 int
 linux_machport_wait_exit(struct kqueue *kq, int nready, int nevents)
 {
     struct linux_machport_waiter *self = mp_waiter_get();
     struct epoll_event *epevt;
     struct knote *kn;
-    int i, j, n;
+    int i, n;
 
     if (self != NULL)
         LIST_REMOVE(self, entries);
@@ -876,21 +922,12 @@ linux_machport_wait_exit(struct kqueue *kq, int nready, int nevents)
     LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
         if (!linux_machport_deliverable(kn) && !(mp_enabled(kn) && mp_has_work(kn)))
             continue;
-        for (j = 0; j < nready; j++) {
-            if (epevt[j].data.ptr == kn)
-                break;
-        }
-        if (j < nready)
-            continue;
-        if (nready >= nevents) {
-            /* no room in this call; the next one returns it */
-            mp_wake_raise(kq);
+        if (!mp_add_ready(epevt, &nready, nevents, kn))
             break;
-        }
-        memset(&epevt[nready], 0, sizeof(epevt[nready]));
-        epevt[nready].events = EPOLLIN;
-        epevt[nready].data.ptr = kn;
-        nready++;
+    }
+    LIST_FOREACH(kn, &kq->kq_last, kn_last) {
+        if (!mp_add_ready(epevt, &nready, nevents, kn))
+            break;
     }
 
     return (nready);

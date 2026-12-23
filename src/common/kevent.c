@@ -238,14 +238,32 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
      * that, and ENOENT would tell it that the unote can be freed.
      */
     if ((src->flags & (EV_DELETE | EV_ENABLE)) == EV_DELETE &&
-            (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 &&
+            (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 && !(kn->kn_flags & KNFL_LAST_EVENT) &&
             ((kn->kev.flags & EV_DISABLE) || (kn->kn_flags & KNFL_DEFER_DELETE) || knote_event_taken(kn))) {
         kn->kn_flags |= KNFL_DEFER_DELETE;
         errno = EINPROGRESS;
         return (-1);
     }
 
-    if ((src->flags & EV_DELETE) || ((kn->kn_flags & KNFL_DEFER_DELETE) && (src->flags & EV_ENABLE))) {
+    /*
+     * x86Sim: XNU changes nothing any more in a knote whose deletion was deferred. When it is enabled again, by a thread
+     * that was done with its event while another one canceled the source, it has one last event, which says that the knote
+     * is gone (EV_DELETE). Deleted without a word, the source was never told, and its cancellation never ended. (A message
+     * that the server had taken for the knote by then comes instead, as the last event.)
+     */
+    if ((kn->kn_flags & KNFL_DEFER_DELETE) && !(src->flags & EV_DELETE)) {
+        if (!(src->flags & EV_ENABLE))
+            return (0);
+        if (knote_event_taken(kn)) {
+            if (!(kn->kev.flags & EV_DISABLE))
+                return (0);
+            KNOTE_ENABLE(kn);
+            return (filt->kn_enable(filt, kn));
+        }
+        return (knote_last_event(kn) ? 0 : knote_delete(filt, kn));
+    }
+
+    if (src->flags & EV_DELETE) {
         rv = knote_delete(filt, kn);
         dbg_printf("knote_delete returned %d", rv);
     } else if ((src->flags & (EV_ADD | EV_DISABLE)) == EV_ADD && src->filter == EVFILT_TIMER) {
