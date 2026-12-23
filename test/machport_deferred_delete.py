@@ -219,11 +219,12 @@ static bool server_takes(void)
 	return false;
 }
 static uint32_t kind = dserver_kqchan_mach_port_event_processed, result = MACH_MSG_SUCCESS;
+static uint16_t event_flags;
 static void server_sends(void)
 {
 	pthread_mutex_lock(&server_lock);
 	dserver_kqchan_mach_port_event_t event = { .header = { dserver_kqchan_msgnum_mach_port_event, 0 }, .kind = kind, .sequence = shared->sequence,
-		.kev = { .fflags = result, .data = 4, .ext = { buffer, 4 } } };
+		.kev = { .flags = event_flags, .fflags = result, .data = 4, .ext = { buffer, 4 } } };
 	send(server_fd, &event, sizeof(event), MSG_NOSIGNAL);
 	taking = false;
 	if (detach_waits)
@@ -325,8 +326,12 @@ int main(int argc, char** argv)
 
 	alarm(15);
 	kinds = !strcmp(argv[2], "reply") ? EV_DISPATCH2 | EV_ONESHOT | EV_VANISHED : !strcmp(argv[2], "channel") ? EV_DISPATCH2 : 0;
-	if (argc > 3)
-		*(!strcmp(argv[3], "none") ? &kind : &result) = !strcmp(argv[3], "none") ? dserver_kqchan_mach_port_event_none : MACH_RCV_TOO_LARGE;
+	if (argc > 3 && !strcmp(argv[3], "none"))
+		kind = dserver_kqchan_mach_port_event_none;
+	else if (argc > 3 && !strcmp(argv[3], "vanished"))
+		event_flags = EV_DISPATCH2 | EV_ONESHOT | EV_VANISHED;
+	else if (argc > 3)
+		result = MACH_RCV_TOO_LARGE;
 	pthread_once(&epevt_once, tls_setup);
 	tracing_mutex_init(&the_kq.kq_mtx, NULL);
 	the_kq.kq_id = epoll_create1(0);
@@ -401,6 +406,9 @@ class DeferredDelete(unittest.TestCase):
 
     def test_the_message_is_still_in_the_port(self):
         self.check('nothing taken', 'too large')
+
+    def test_the_port_is_gone(self):
+        self.check('nothing taken', 'vanished')
 
 
 if __name__ == '__main__':
