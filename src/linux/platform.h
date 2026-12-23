@@ -135,6 +135,8 @@ int     linux_machport_wait_exit(struct kqueue *, int, int);
 int     linux_machport_copyout_qos(struct kevent64_s *, struct knote *, void *, struct kevent_qos_s *);
 int     linux_machport_deliverable(struct knote *);
 void    linux_machport_delivered(struct knote *);
+int     linux_machport_event_taken(struct knote *);
+#define knote_event_taken(kn) linux_machport_event_taken(kn)
 void    linux_machport_after_copyout(struct kqueue *);
 int     linux_machport_is_wake_event(struct kqueue *, struct epoll_event *);
 

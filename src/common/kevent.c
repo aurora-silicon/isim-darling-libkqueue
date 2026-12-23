@@ -231,10 +231,15 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
      * once let it free the unote (e.g. a mach reply unote when a peer died) while the
      * event was still queued for a workqueue thread: "API MISUSE: Resurrection of an
      * object" in _dispatch_kevent_merge, SIGSEGVs on stale unotes (backboardd).
+     *
+     * An event that took a message off its port before anyone has seen it (the server
+     * receives for a waiting thread) is as good as delivered. The knote stays then, too,
+     * until its owner has the event: libdispatch may ask for the deletion again before
+     * that, and ENOENT would tell it that the unote can be freed.
      */
     if ((src->flags & (EV_DELETE | EV_ENABLE)) == EV_DELETE &&
             (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 &&
-            ((kn->kev.flags & EV_DISABLE) || (kn->kn_flags & KNFL_DEFER_DELETE))) {
+            ((kn->kev.flags & EV_DISABLE) || (kn->kn_flags & KNFL_DEFER_DELETE) || knote_event_taken(kn))) {
         kn->kn_flags |= KNFL_DEFER_DELETE;
         errno = EINPROGRESS;
         return (-1);
@@ -243,21 +248,6 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
     if ((src->flags & EV_DELETE) || ((kn->kn_flags & KNFL_DEFER_DELETE) && (src->flags & EV_ENABLE))) {
         rv = knote_delete(filt, kn);
         dbg_printf("knote_delete returned %d", rv);
-        /*
-         * The filter may keep an event that already took a message off its source (a mach port event
-         * the server processed while a thread waited). It is delivered after this deletion, so the
-         * deletion is deferred like one of a disabled knote: EINPROGRESS now, and the event, flagged
-         * EV_DELETE as in xnu, ends the knote. The owner of the udata reclaims it only then.
-         * The knote is not freed before kqueue_cleanup(), so its flags can be read here.
-         */
-        if (rv == 0 && (src->flags & EV_DELETE) && !(src->flags & EV_ENABLE) &&
-                (src->flags & EV_DISPATCH2) == EV_DISPATCH2 &&
-                (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 &&
-                (kn->kn_flags & KNFL_LATE_EVENT)) {
-            kn->kn_flags |= KNFL_LATE_DELETE_ACK;
-            errno = EINPROGRESS;
-            return (-1);
-        }
     } else if ((src->flags & (EV_ADD | EV_DISABLE)) == EV_ADD && src->filter == EVFILT_TIMER) {
         /*
          * x86Sim: EV_ADD on an existing timer re-arms it with the new deadline, as XNU's

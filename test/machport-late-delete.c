@@ -7,17 +7,17 @@
  * When a thread waits in kevent, darlingserver receives the message of a ready port for the knote
  * at once; the event is on its way to the caller before the caller has seen it. A thread that
  * deletes the knote with EV_DELETE | EV_DISPATCH2 (as libdispatch does when it cancels a mach
- * source or reply) at that moment must not report the deletion as complete: the event is still
+ * source or reply) at that moment must not be told that the knote is gone: the event is still
  * delivered, and its udata may have been freed by then. On macOS the deletion of a knote with
- * an event in flight is deferred: kevent returns EINPROGRESS and the event follows, flagged
- * EV_DELETE | EV_ONESHOT.
+ * an event in flight is deferred: kevent returns EINPROGRESS, however often it is asked, until
+ * the owner has the event and deletes the knote with EV_DELETE | EV_ENABLE.
  *
  * The test registers a port, sends it one message and deletes the knote right away, while another
  * thread waits in kevent. With a delay swept over the iterations, it checks for each knote:
  *   - a deletion that returned 0 is not followed by an event for that knote,
- *   - a deletion that returned EINPROGRESS is followed by an event flagged EV_DELETE (or, when the
- *     event was delivered before the deletion, completes when the knote is enabled again),
- *     and no event follows that one.
+ *   - a deletion that returned EINPROGRESS returns it again when it is repeated (libdispatch does
+ *     that, and frees the udata on any other answer), and has one event, before or after it,
+ *   - EV_DELETE | EV_ENABLE then deletes the knote, and no event follows.
  */
 #include <errno.h>
 #include <mach/mach.h>
@@ -35,7 +35,6 @@
 
 struct logged {
 	uint64_t udata;
-	uint16_t flags;
 	uint64_t t_ns;
 };
 
@@ -64,7 +63,6 @@ static void *waiter(void *arg)
 			int slot = atomic_fetch_add(&nevents, 1);
 			if (slot < MAX_EVENTS) {
 				events[slot].udata = out[i].udata;
-				events[slot].flags = out[i].flags;
 				events[slot].t_ns = t;
 			}
 		}
@@ -78,7 +76,7 @@ struct iteration {
 	uint64_t udata;
 	enum outcome outcome;
 	int err;
-	uint64_t t_begin, t_end;
+	uint64_t t_begin, t_end, t_gone;
 };
 
 int main(int argc, char **argv)
@@ -86,7 +84,8 @@ int main(int argc, char **argv)
 	int iterations = argc > 1 ? atoi(argv[1]) : 300;
 	struct iteration *its = iterations > 0 ? calloc(iterations, sizeof(*its)) : NULL;
 	pthread_t th;
-	int deleted_now = 0, deferred = 0, failed = 0, late = 0, overlap = 0, ack_missing = 0, acked = 0, after_ack = 0;
+	int deleted_now = 0, deferred = 0, failed = 0, late = 0, overlap = 0;
+	int gone_early = 0, no_event = 0, several = 0, not_deleted = 0, after_end = 0;
 
 	kq = kqueue();
 	if (kq < 0 || its == NULL || iterations > MAX_EVENTS / 2) {
@@ -148,22 +147,27 @@ int main(int argc, char **argv)
 		}
 		it->t_end = now_ns();
 
-		/* an event of a deferred deletion is the one that ends it; one delivered before is ended by enabling */
 		if (it->outcome == DEFERRED) {
 			int seen = 0;
+
+			/* asked again, before or after the waiter has the event */
+			usleep((i / 10 % 5) * 30);
+			if (kevent64(kq, &del, 1, NULL, 0, 0, NULL) == 0 || errno != EINPROGRESS)
+				gone_early++;
+
 			for (int w = 0; w < 100 && !seen; w++) {
-				for (int e = 0; e < atomic_load(&nevents) && e < MAX_EVENTS; e++) {
-					if (events[e].udata == it->udata && (events[e].flags & EV_DELETE))
-						seen = 1;
-				}
+				for (int e = 0; e < atomic_load(&nevents) && e < MAX_EVENTS; e++)
+					seen |= events[e].udata == it->udata;
 				if (!seen)
 					usleep(1000);
 			}
-			if (!seen) {
-				del.flags = EV_DELETE | EV_ENABLE | EV_DISPATCH | EV_UDATA_SPECIFIC;
-				if (kevent64(kq, &del, 1, NULL, 0, 0, NULL) < 0)
-					ack_missing++;
-			}
+			no_event += !seen;
+
+			/* the owner has the event: this ends the knote */
+			del.flags = EV_DELETE | EV_ENABLE | EV_DISPATCH | EV_UDATA_SPECIFIC;
+			if (kevent64(kq, &del, 1, NULL, 0, 0, NULL) < 0)
+				not_deleted++;
+			it->t_gone = now_ns();
 		}
 		mach_port_destroy(mach_task_self(), port);
 	}
@@ -174,28 +178,28 @@ int main(int argc, char **argv)
 
 	for (int i = 0; i < iterations; i++) {
 		struct iteration *it = &its[i];
-		int acked_here = 0;
+		int own = 0;
 		for (int e = 0; e < atomic_load(&nevents) && e < MAX_EVENTS; e++) {
 			if (events[e].udata != it->udata)
 				continue;
-			if (acked_here)
-				after_ack++;
+			own++;
 			if (it->outcome == DELETED_NOW && events[e].t_ns >= it->t_end)
 				late++;
 			else if (it->outcome == DELETED_NOW && events[e].t_ns >= it->t_begin)
 				overlap++;
-			if (events[e].flags & EV_DELETE)
-				acked_here = 1;
+			else if (it->outcome == DEFERRED && events[e].t_ns >= it->t_gone)
+				after_end++;
 		}
-		acked += acked_here;
+		several += own > 1;
 		deleted_now += it->outcome == DELETED_NOW;
 		deferred += it->outcome == DEFERRED;
 		failed += it->outcome == FAILED;
 	}
 
-	printf("iterations=%d deleted_now=%d deferred=%d failed=%d late_after_delete=%d overlap=%d acked=%d after_ack=%d ack_missing=%d\n",
-			iterations, deleted_now, deferred, failed, late, overlap, acked, after_ack, ack_missing);
-	if (late || failed || after_ack || ack_missing) {
+	printf("iterations=%d deleted_now=%d deferred=%d failed=%d late_after_delete=%d overlap=%d gone_early=%d no_event=%d several=%d "
+			"not_deleted=%d after_end=%d\n",
+			iterations, deleted_now, deferred, failed, late, overlap, gone_early, no_event, several, not_deleted, after_end);
+	if (late || failed || gone_early || no_event || several || not_deleted || after_end) {
 		printf("FAIL\n");
 		return 1;
 	}

@@ -357,7 +357,8 @@ mp_arm(struct knote *kn)
 {
     struct linux_machport_waiter *waiter = LIST_FIRST(&kn->kn_kq->kq_mp_waiters);
 
-    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn) || waiter == NULL)
+    /* a knote that its owner wants deleted has its last event already */
+    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn) || (kn->kn_flags & KNFL_DEFER_DELETE) || waiter == NULL)
         return;
 
     if (++kn->kn_mp.arming == 0)
@@ -458,25 +459,8 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
     }
 
     if ((pending = mp_pop_event(kn)) != NULL) {
-        /*
-         * A knote whose deletion was reported as deferred (EINPROGRESS) is ended by one event flagged
-         * EV_DELETE, as in xnu: the caller reclaims its udata on seeing it, so no event may follow. If the
-         * knote kept several, the newest is the one that describes the message left in the receive buffer; as for any event
-         * dropped at deletion, the rights and memory of the older messages are not returned.
-         */
-        if (kn->kn_flags & KNFL_LATE_DELETE_ACK) {
-            struct linux_machport_event *older;
-
-            while (kn->kn_mp.pending != NULL) {
-                older = pending;
-                pending = mp_pop_event(kn);
-                free(older);
-            }
-        }
         mp_apply(dst, qos, pending->flags, pending->fflags, pending->data, pending->ext);
         free(pending);
-        if (kn->kn_flags & KNFL_LATE_DELETE_ACK)
-            dst->flags |= EV_DISPATCH2 | EV_ONESHOT | EV_DELETE;
         return (0);
     }
 
@@ -679,10 +663,12 @@ evfilt_machport_knote_delete(struct filter *filt, struct knote *kn)
     /*
      * A message received for the knote before it was deleted was taken off the port
      * while a thread waited for the knote: that thread's kevent call (or the next one) returns it.
+     * Not for an EV_DISPATCH2 knote: this is its owner's delete then (kevent_copyin_one_qos()), who
+     * frees the udata at once.
      */
-    if (!forked && (kn->kn_mp.flags & MP_LISTED) && mp_drop_unconsumed_events(kn)) {
+    if (!forked && (kn->kn_mp.flags & MP_LISTED) && (kn->kev.flags & EV_DISPATCH2) != EV_DISPATCH2 &&
+            mp_drop_unconsumed_events(kn)) {
         knote_retain(kn);
-        kn->kn_flags |= KNFL_LATE_EVENT;
         mp_wake_raise(kn->kn_kq);
     } else {
         mp_unlist(kn);
@@ -739,6 +725,39 @@ evfilt_machport_destroy(struct filter *filt)
         if (kn->kn_flags & KNFL_KNOTE_DELETED)
             knote_release(kn);
     }
+}
+
+/*
+ * Whether the server has taken a message off the port for this enabled knote and nobody has the event yet. The
+ * message can't go back, so the event is still to be delivered: called when the knote is to be deleted.
+ */
+int
+linux_machport_event_taken(struct knote *kn)
+{
+    struct linux_machport_event *older;
+
+    if (kn->kev.filter != EVFILT_MACHPORT || !(kn->kn_mp.flags & MP_LISTED))
+        return (0);
+
+    /* from here on the server takes no message for the knote; the events it has started are collected */
+    if ((kn->kn_mp.flags & MP_ARMED_ONCE) && kn->kdata.kn_dupfd >= 0) {
+        mp_disarm(kn);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        mp_collect(kn);
+    }
+    if (!mp_drop_unconsumed_events(kn))
+        return (0);
+
+    /*
+     * One event follows. If there are several, the newest is the one that describes the message left in the receive
+     * buffer; as for any event dropped at deletion, the rights and memory of the older messages are not returned.
+     */
+    while (kn->kn_mp.pending->next != NULL) {
+        older = mp_pop_event(kn);
+        free(older);
+    }
+    mp_wake_raise(kn->kn_kq);
+    return (1);
 }
 
 int
