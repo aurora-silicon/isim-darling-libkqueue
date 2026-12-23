@@ -103,6 +103,10 @@ inotify_event_dump(struct inotify_event *evt)
  */
 #include <sys/eventfd.h>
 
+#ifndef IN_CLOEXEC
+#define IN_CLOEXEC 02000000  /* Linux's O_CLOEXEC; Darling's header doesn't have it */
+#endif
+
 struct vn_watch {
     struct knote *kn;
     int wd;            /* inotify watch descriptor, -1 once inotify dropped it (IN_IGNORED) */
@@ -130,14 +134,14 @@ vn_data(struct filter *filt)
         errno = ENOMEM;
         return (NULL);
     }
-    d->ifd = inotify_init();
+    /* a started program would keep the instance and its watches, with nobody to read it */
+    d->ifd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
     if (d->ifd < 0) {
         e = errno;
         free(d);
         errno = e;
         return (NULL);
     }
-    (void) fcntl(d->ifd, F_SETFL, O_NONBLOCK);
     d->sentinel.kev.filter = EVFILT_VNODE;
     d->sentinel.kn_kq = filt->kf_kqueue;
     d->sentinel.kdata.kn_eventfd = -1;
