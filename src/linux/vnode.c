@@ -75,6 +75,16 @@ inotify_event_dump(struct inotify_event *evt)
 
 #ifdef DARLING
 /*
+ * x86Sim: __linux_syscall() is declared with "..." but defined with six longs. On Apple's arm64 the arguments of a
+ * variadic call go on the stack, where the function doesn't look: the kernel got whatever was in the registers, and
+ * every file watch failed there. Called as it is defined (as libsyscall's os/tsd.h does).
+ */
+#define VN_SYSCALL(nr, a, b, c) \
+    (((int (*)(int, long, long, long, long, long, long)) __linux_syscall)((nr), (long) (a), (long) (b), (long) (c), 0, 0, 0))
+#endif
+
+#ifdef DARLING
+/*
  * x86Sim: one inotify instance per kqueue, not one per knote.
  *
  * Upstream libkqueue gave every EVFILT_VNODE knote its own inotify instance. Linux limits a user to
@@ -207,8 +217,7 @@ vn_add_watch(struct evfilt_data *d, struct knote *kn)
     char fdpath[64];
 
     snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", (int) kn->kev.ident);
-    return (__linux_syscall(VN_NR_INOTIFY_ADD_WATCH, d->ifd, (long) fdpath,
-            (long) (vn_mask(kn) | IN_MASK_ADD)));
+    return (VN_SYSCALL(VN_NR_INOTIFY_ADD_WATCH, d->ifd, fdpath, vn_mask(kn) | IN_MASK_ADD));
 }
 
 static int
@@ -425,7 +434,7 @@ evfilt_vnode_knote_delete(struct filter *filt, struct knote *kn)
         if (d->w[i].wd == wd)
             shared = 1;
     if (wd >= 0 && !shared)
-        (void) __linux_syscall(VN_NR_INOTIFY_RM_WATCH, d->ifd, wd);
+        (void) VN_SYSCALL(VN_NR_INOTIFY_RM_WATCH, d->ifd, wd, 0);
     return (0);
 }
 
@@ -558,7 +567,7 @@ add_watch(struct filter *filt, struct knote *kn)
         char fdpath[64];
         long r;
         snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", (int) kn->kev.ident);
-        r = __linux_syscall(VN_NR_INOTIFY_ADD_WATCH, ifd, (long) fdpath, mask);
+        r = VN_SYSCALL(VN_NR_INOTIFY_ADD_WATCH, ifd, fdpath, mask);
         if (r < 0) {
             errno = (r == -2) ? ENOENT : (r == -13) ? EACCES : (r == -28) ? ENOSPC : EINVAL;
             kn->kev.data = -1;
